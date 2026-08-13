@@ -1,4 +1,10 @@
-﻿import { Command } from "commander";
+﻿/**
+ * 安装门禁（install gate）命令行模块：
+ * 在 npm/pnpm/yarn 安装依赖之前先对目标包执行安全评分，
+ * 低于阈值时要求用户人工确认后才放行安装；
+ * 同时提供 shell 包装函数与 PATH 垫片的安装/卸载能力。
+ */
+import { Command } from "commander";
 import { spawnSync, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -12,11 +18,15 @@ const GATE_ENABLED_KEY = "installGate.enabled";
 const GATE_THRESHOLD_KEY = "installGate.threshold";
 const DEFAULT_THRESHOLD = 85;
 
+/** 门禁配置：启用开关与触发人工确认的最低安全评分阈值。 */
 interface GateConfig {
   readonly enabled: boolean;
   readonly threshold: number;
 }
 
+/**
+ * 从配置数据库读取门禁开关与阈值；未配置时返回默认阈值 85。
+ */
 export async function readGateConfig(db?: string, proxy?: string): Promise<GateConfig> {
   const engine = await createEngine(db, proxy);
   try {
@@ -48,6 +58,7 @@ async function writeGateConfig(
 }
 
 /** Ask the user to confirm, returning `true` when they do. */
+/** 向用户询问 y/n 确认，输入 y 或 yes 视为同意。 */
 async function confirm(message: string): Promise<boolean> {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   try {
@@ -58,6 +69,10 @@ async function confirm(message: string): Promise<boolean> {
   }
 }
 
+/**
+ * 注册门禁子命令组（status / enable / disable / set-threshold / shell），
+ * 以及带安全门禁检查的 install 命令。
+ */
 export function registerInstallGateCommands(program: Command): void {
   const gate = program
     .command("gate")
@@ -90,6 +105,8 @@ export function registerInstallGateCommands(program: Command): void {
 
       // Automatically install the shell wrappers and PATH shims so npm/pnpm/
       // yarn add go through the gate without any further step.
+      // 自动安装 shell 包装函数与 PATH 垫片，让 npm/pnpm/yarn add
+      // 无需任何额外步骤即可自动经过门禁检查。
       if (options.shell !== false) {
         try {
           installShims();
@@ -155,6 +172,7 @@ export function registerInstallGateCommands(program: Command): void {
           process.exitCode = 1;
           return;
         }
+        // Windows 下以管理员权限把垫片目录写入系统级 PATH（Machine 级）。
         try {
           installShims();
           const dir = getShimDir();
@@ -243,6 +261,8 @@ export function registerInstallGateCommands(program: Command): void {
 
       // --yes / --dry-run / --threshold / --dir / --json are consumed here;
       // everything else is passed through to the package manager.
+      // --yes / --dry-run / --threshold / --dir / --json 由本命令自己消费，
+      // 其余参数全部原样透传给底层包管理器执行。
       let yes = false;
       let dryRun = false;
       let json = false;
@@ -301,6 +321,7 @@ export function registerInstallGateCommands(program: Command): void {
       }
 
       // Gate enabled: check every target package.
+      // 门禁已开启：逐个对待安装的包执行安全扫描并评分。
       interface CheckedPackage {
         readonly name: string;
         readonly version: string;
@@ -355,6 +376,7 @@ export function registerInstallGateCommands(program: Command): void {
         console.log(JSON.stringify({ threshold, packages: checked }, null, 2));
       }
 
+      // 评分低于阈值的包需要人工确认（除非指定 --yes），确认后才放行安装。
       const below = checked.filter((c) => c.belowThreshold);
       if (below.length > 0) {
         console.error(t("install.belowThreshold", { threshold: String(threshold) }));
@@ -384,6 +406,9 @@ export function registerInstallGateCommands(program: Command): void {
 /**
  * Detect the package manager used by the current project by walking up from
  * `cwd` to the filesystem root: `packageManager` field first, then lockfiles.
+ * 从当前目录逐级向上遍历至文件系统根目录：优先读取 package.json 的
+ * packageManager 字段，其次根据锁文件（pnpm-lock.yaml / yarn.lock /
+ * package-lock.json）判断项目使用的包管理器。
  */
 function detectPackageManager(cwd = process.cwd()): "npm" | "pnpm" | "yarn" {
   let dir = path.resolve(cwd);
@@ -426,6 +451,12 @@ function pmVerb(pm: "npm" | "pnpm" | "yarn"): "add" | "install" {
  * When the caller is one of our own PATH shims it sets NPMSAFE_REAL_NPM /
  * NPMSAFE_REAL_PNPM / NPMSAFE_REAL_YARN to the real binary, which we honour
  * to avoid the shim calling itself recursively.
+ *
+ * 不使用 shell 直接运行包管理器。Windows 下可执行文件是 .cmd 垫片，
+ * 因此通过 cmd.exe 并对每个参数显式加引号转义后调用（避免已废弃的
+ * shell=true 参数拼接方式）。当调用方是我们自己的 PATH 垫片时，会通过
+ * NPMSAFE_REAL_NPM / NPMSAFE_REAL_PNPM / NPMSAFE_REAL_YARN 环境变量
+ * 指向真实可执行文件，防止垫片递归调用自身。
  */
 function runPackageManager(
   pm: "npm" | "pnpm" | "yarn",
@@ -461,6 +492,7 @@ function quoteWinArg(arg: string): string {
 
 // ---------------------------------------------------------------------------
 // Shell wrappers: route npm/pnpm/yarn add through the gate automatically
+// Shell 包装函数：让 bash/zsh/PowerShell 中的 npm/pnpm/yarn add 自动经过门禁
 // ---------------------------------------------------------------------------
 
 const SHELL_BLOCK_START = "# >>> npm-safe gate >>>";
@@ -570,6 +602,7 @@ function installShellBlock(file: string): "created" | "updated" | "existing" {
   }
   if (existed) {
     // Replace the previous block in place.
+    // 就地替换旧的包装块（覆盖旧版本生成的包装函数）。
     const start = content.indexOf(SHELL_BLOCK_START);
     const end = content.indexOf(SHELL_BLOCK_END);
     if (start >= 0 && end >= 0) {
@@ -602,6 +635,7 @@ function removeShellBlock(file: string): boolean {
 
 // ---------------------------------------------------------------------------
 // PATH shims: intercept npm/pnpm/yarn in EVERY shell (cmd, PowerShell, bash)
+// PATH 垫片：在所有 shell（cmd / PowerShell / bash）中拦截 npm/pnpm/yarn
 // ---------------------------------------------------------------------------
 
 /** Directory holding the npm-safe command shims. */
@@ -613,6 +647,9 @@ export function getShimDir(): string {
  * Generate a Windows .cmd shim that routes install/add/i through
  * `npm-safe install` and forwards every other command straight to the real
  * package manager.
+ *
+ * 生成 Windows 的 .cmd 垫片：把 install / add / i 命令转入
+ * `npm-safe install`，其余命令直接转发给真实的包管理器执行。
  */
 function shimContent(pm: "npm" | "pnpm" | "yarn"): string {
   const envVar = `NPMSAFE_REAL_${pm.toUpperCase()}`;
@@ -650,6 +687,7 @@ exit /b %errorlevel%
 }
 
 /** Write the three shims into the shim directory (idempotent). */
+/** 将 npm/pnpm/yarn 三个垫片写入垫片目录（幂等操作，重复执行安全）。 */
 function installShims(): void {
   const dir = getShimDir();
   fs.mkdirSync(dir, { recursive: true });

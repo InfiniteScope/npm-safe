@@ -15,6 +15,17 @@
  *
  * @module store/cache-manager
  */
+/**
+ * @npm-safe/core 的缓存读写层。
+ *
+ * CacheManager 基于 DatabaseManager 连接，为缓存包元数据、安全扫描报告、
+ * 监控列表与键值设置表提供类型化访问。它负责 packages 表的 TTL 策略：
+ * 每次 setPackage 都会写入过期时间（ttl_until = 当前时间 + cacheTtlMs），
+ * getPackage 拒绝返回已过期的行。刷新调度不属于本模块职责（由
+ * refresh-scheduler 负责），本模块只负责读写。
+ *
+ * 所有方法均返回 Promise 以保持 API 一致（底层 better-sqlite3 为同步调用）。
+ */
 
 import Database from "better-sqlite3";
 import { DatabaseManager } from "./database.js";
@@ -148,6 +159,7 @@ export class CacheManager {
    * @returns The cached {@link PackageMetadata}, or `null` if absent/stale.
    */
   async getPackage(name: string): Promise<PackageMetadata | null> {
+    // 查询包元数据：仅返回 TTL 未过期的行（ttl_until >= 当前时间）
     const row = this.db
       .prepare<[string]>(
         "SELECT name, latest_version, description, homepage, repository, registry_data, cached_at, ttl_until FROM packages WHERE name = ? AND ttl_until >= strftime('%Y-%m-%d %H:%M:%f', 'now')",
@@ -155,9 +167,11 @@ export class CacheManager {
       .get(name) as PackageRow | undefined;
     if (row === undefined) return null;
     try {
+      // 反序列化整包元数据（registry_data 列存完整 packument JSON）
       const parsed = JSON.parse(row.registry_data) as PackageMetadata;
       return parsed;
     } catch {
+      // JSON 损坏时按未命中处理
       return null;
     }
   }
@@ -430,12 +444,14 @@ export class CacheManager {
     readonly score: number;
     readonly timestamp: string;
   }): Promise<void> {
+    // 写入一条检查历史记录（CLI 与桌面 GUI 共用该表，实现历史互通）
     this.db
       .prepare<[string, string, number, string]>(
         `INSERT INTO check_history (package_name, level, score, timestamp)
          VALUES (?, ?, ?, ?)`,
       )
       .run(entry.packageName, entry.level, entry.score, entry.timestamp);
+    // 只保留最新的 MAX_CHECK_HISTORY（默认 1000）条：删除超出上限的旧记录
     this.db
       .prepare(
         `DELETE FROM check_history WHERE id NOT IN (
@@ -451,6 +467,7 @@ export class CacheManager {
   async getHistory(limit?: number): Promise<
     ReadonlyArray<{ readonly packageName: string; readonly level: string; readonly score: number; readonly timestamp: string }>
   > {
+    // 读取检查历史：按时间倒序（新的在前），limit 上限为 1000
     const capped = Math.max(1, Math.min(limit ?? MAX_CHECK_HISTORY, MAX_CHECK_HISTORY));
     const rows = this.db
       .prepare(

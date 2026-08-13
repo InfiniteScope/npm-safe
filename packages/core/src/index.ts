@@ -7,6 +7,13 @@
  *
  * @module index
  */
+/**
+ * @npm-safe/core 的统一组合层（门面模块）。
+ *
+ * NpmSafeEngine 将数据库、缓存、注册表客户端、限速器、静态分析器与刷新
+ * 调度器组合为单一门面，对外暴露引擎的全部公共 API，便于上层（CLI、桌面
+ * 端、AI 技能）统一调用。
+ */
 
 import { DatabaseManager } from './store/database.js';
 import { CacheManager } from './store/cache-manager.js';
@@ -220,15 +227,21 @@ export class NpmSafeEngine {
    * @param options - Optional configuration overrides; see
    *   {@link NpmSafeEngineOptions} for available options.
    */
+  // 构造函数：装配全部内部协作组件（数据库、缓存、注册表客户端、令牌桶
+  // 限速器、静态分析器、规则配置、LLM 配置、刷新调度器）。
   constructor(options?: NpmSafeEngineOptions) {
+    // 打开（或创建）本地 SQLite 数据库
     this.database = new DatabaseManager(options?.dbPath ?? './npm-safe.db');
+    // 基于数据库构建带 TTL 的缓存层
     this.cache = new CacheManager(this.database, {
       cacheTtlMs: options?.cacheTtlMs,
     });
+    // 注册表 HTTP 客户端（可配置 baseUrl 与代理）
     this.client = new NpmRegistryClient({
       baseUrl: options?.registryUrl,
       proxy: options?.proxy,
     });
+    // 令牌桶限速器：默认每秒 5 个令牌、突发上限 10，防止触发注册表限流
     this.limiter = new TokenBucket(
       options?.rateLimit ?? 5,
       options?.rateLimitBurst ?? 10,
@@ -236,9 +249,12 @@ export class NpmSafeEngine {
     this.ruleConfig = new RuleConfigManager(options?.rulesConfigPath);
     this.analyzer = new StaticAnalyzer(undefined, this.ruleConfig);
     this.llmConfig = new LlmConfigManager(options?.llmConfigPath);
+    // 优先使用程序化传入的 LLM 配置；否则从 llm.json（或环境变量）解析，
+    // 未配置 API 密钥时静默返回 undefined（LLM 扫描自动禁用）
     this.llmProvider = options?.llm
       ? createLlmProvider(options.llm)
       : this.llmConfig.createProvider();
+    // 调度器通过 getter 读取当前 LLM 提供者，支持运行时动态切换
     this.scheduler = new RefreshScheduler(
       this.client,
       this.cache,
@@ -246,12 +262,14 @@ export class NpmSafeEngine {
       this.analyzer,
       () => this.llmProvider,
     );
+    // 启动时异步加载 ~/.npm-safe/rules/ 下的第三方规则插件
     void this.loadRulePlugins(options?.rulesDir);
   }
 
   // --------------------------------------------------------------------------
   // Package checking & searching
   // --------------------------------------------------------------------------
+  // 包检查与搜索：核心业务入口，上层所有"检查一个包"的请求最终都汇聚于此。
 
   /**
    * Check a package by name, returning cached data if still fresh, or fetching
@@ -267,18 +285,22 @@ export class NpmSafeEngine {
    */
   async checkPackage(name: string): Promise<CheckResult> {
     // 1. Try the cache first.
+    // 第一步：优先查缓存——缓存未过期则直接复用元数据与扫描报告，避免重复请求注册表。
     const cached = await this.cache.getPackage(name);
     if (cached !== null) {
       const latestVersion = cached['dist-tags'].latest;
+      // 读取该版本的静态扫描报告（若存在）
       const staticScan = await this.cache.getSecurityReport(
         name,
         latestVersion,
       );
+      // 已启用 LLM 时：优先用缓存的 LLM 报告，没有则现场调用 LLM 扫描
       const llmScan = this.llmProvider
         ? (await this.cache.getLlmScanReport(name, latestVersion)) ??
           await this.scanWithLlm(cached, latestVersion)
         : undefined;
 
+      // 组装检查结果（缓存命中时 cachedAt 未知，传 null）
       return this.buildCheckResult(
         name,
         true,
@@ -295,30 +317,37 @@ export class NpmSafeEngine {
     }
 
     // 2. Cache miss or stale — fetch from the registry.
+    // 第二步：缓存缺失或已过期——从注册表拉取最新元数据。
     try {
       const meta = await this.client.getPackageMetadata(name);
       const latestVersion = meta['dist-tags'].latest;
 
       // Persist the fresh metadata before running analysis so the cache is
       // updated even if analysis fails downstream.
+      // 先持久化元数据再分析：即使后续分析失败，缓存也已更新。
       await this.cache.setPackage(meta);
 
       // Derive a package.json-like object from the latest version manifest
       // for the static analyzer. The spread + double-cast is needed because
       // AbbreviatedVersion is a readonly interface, not a plain object.
+      // 从最新版本清单派生 package.json 对象供静态分析器使用。
+      // （AbbreviatedVersion 是只读接口，需展开 + 双重断言转换为普通对象）
       const manifest = meta.versions[latestVersion];
       const packageJson: Record<string, unknown> | undefined = manifest
         ? ({ ...manifest } as unknown as Record<string, unknown>)
         : undefined;
 
+      // 运行静态分析（对 README 与 package.json 执行全部已启用规则）
       const readme = meta.readme ?? '';
       const report = this.analyzer.analyze(readme, packageJson);
 
+      // 持久化静态扫描报告；启用 LLM 时同步执行语义扫描
       await this.cache.setSecurityReport(report);
       const llmScan = this.llmProvider
         ? await this.scanWithLlm(meta, latestVersion)
         : undefined;
 
+      // 组装完整检查结果（记录本次抓取时间）
       return this.buildCheckResult(
         name,
         true,
@@ -335,6 +364,7 @@ export class NpmSafeEngine {
     } catch (err) {
       // A 404 from the registry means the package simply does not exist —
       // return a graceful "not found" result instead of throwing.
+      // 注册表返回 404 表示包不存在：优雅返回"未找到"结果而非抛异常
       if (err instanceof NpmRegistryError && err.statusCode === 404) {
         return this.buildCheckResult(
           name,
@@ -346,6 +376,7 @@ export class NpmSafeEngine {
           null,
         );
       }
+      // 其他错误（网络、超时等）向上抛出，由调用方处理
       throw err;
     }
   }
@@ -378,20 +409,24 @@ export class NpmSafeEngine {
     names: readonly string[],
     options?: BatchCheckOptions,
   ): Promise<BatchPackageResult[]> {
+    // 并发上限：默认 5，且不超过待检查包数量（最少 1）
     const concurrency = Math.max(
       1,
       Math.min(options?.concurrency ?? 5, names.length || 1),
     );
+    // 结果数组预分配，保证与输入顺序一致
     const results: BatchPackageResult[] = new Array(names.length);
     let next = 0;
     let done = 0;
 
+    // 简单并发池：每个 worker 循环取下一个待检查包，直至耗尽
     const worker = async (): Promise<void> => {
       for (;;) {
         const index = next++;
         if (index >= names.length) return;
         const name = names[index];
         try {
+          // 每次检查消耗一个限速令牌，保证批量请求不超过注册表预算
           await this.limiter.consume(1);
           const result = await this.checkPackage(name);
           const entry: BatchPackageResult = { name, ok: true, result };
@@ -399,6 +434,7 @@ export class NpmSafeEngine {
           done++;
           options?.onProgress?.(done, names.length, entry);
         } catch (error) {
+          // 单包失败隔离：记录错误，不中断整个批次
           const entry: BatchPackageResult = {
             name,
             ok: false,
@@ -830,12 +866,15 @@ function combineScores(
   staticScan: StaticScanReport | null,
   llmScan: LlmScanReport | undefined,
 ): number {
+  // 综合评分：无静态报告记 0 分；未启用 LLM 时直接使用静态分数；
+  // 启用 LLM 时按 60% 静态 + 40% LLM 可疑度加权合成。
   if (!staticScan) return 0;
   if (!llmScan?.enabled) return staticScan.score;
   return Math.round(staticScan.score * 0.6 + (100 - (llmScan.suspiciousScore ?? 0)) * 0.4);
 }
 
 function scoreToSecurityLevel(score: number): SecurityLevel {
+  // 分数到安全等级映射：>=80 安全，>=50 可疑，>=20 危险，其余未知
   if (score >= 80) return SecurityLevel.Safe;
   if (score >= 50) return SecurityLevel.Suspicious;
   if (score >= 20) return SecurityLevel.Dangerous;

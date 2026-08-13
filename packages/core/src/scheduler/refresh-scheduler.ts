@@ -18,6 +18,8 @@
  *
  * @module scheduler/refresh-scheduler
  */
+// 本模块实现自动刷新调度器：定期从 npm registry 拉取包元数据并重新执行静态分析。
+// 调度器本身不包含 GUI 或 CLI 逻辑，所有 registry 调用均通过令牌桶限流。
 
 import { EventEmitter } from 'node:events';
 
@@ -33,18 +35,23 @@ import type { LlmScanProvider } from '../llm/provider.js';
 /**
  * Payload of the `refresh:start` event.
  */
+// `refresh:start` 事件的载荷：标识即将开始刷新的包名。
 export interface RefreshStartPayload {
   /** Name of the package about to be refreshed. */
+  // 即将被刷新的包名称。
   readonly packageName: string;
 }
 
 /**
  * Payload of the `refresh:complete` event.
  */
+// `refresh:complete` 事件的载荷：携带刷新成功后的静态扫描报告（可选 LLM 扫描结果）。
 export interface RefreshCompletePayload {
   /** Name of the package that was refreshed. */
+  // 已完成刷新的包名称。
   readonly packageName: string;
   /** The static scan report produced during the refresh. */
+  // 刷新过程中生成的静态扫描报告。
   readonly report: StaticScanReport;
   readonly llmScan?: LlmScanReport;
 }
@@ -52,16 +59,20 @@ export interface RefreshCompletePayload {
 /**
  * Payload of the `refresh:error` event.
  */
+// `refresh:error` 事件的载荷：携带刷新失败的包名及错误信息（不向外抛出）。
 export interface RefreshErrorPayload {
   /** Name of the package whose refresh failed. */
+  // 刷新失败的包名称。
   readonly packageName: string;
   /** The error that caused the refresh to fail. */
+  // 导致刷新失败的原始错误。
   readonly error: unknown;
 }
 
 /**
  * Default refresh interval: 1 hour in milliseconds.
  */
+// 默认刷新间隔：1 小时（以毫秒计）。
 const DEFAULT_INTERVAL_MS = 3_600_000;
 
 /**
@@ -92,14 +103,20 @@ const DEFAULT_INTERVAL_MS = 3_600_000;
  * scheduler.stop();
  * ```
  */
+// 刷新调度器类：负责定时轮询 npm registry、更新缓存并重跑静态分析器。
+// 通过 start()/stop() 控制刷新循环的启停，刷新进度通过三个事件对外暴露。
 export class RefreshScheduler extends EventEmitter {
   /** Registry client used to fetch fresh packuments. */
+  // 用于拉取最新包元数据的 registry 客户端。
   private readonly client: NpmRegistryClient;
   /** Cache manager used to read the watchlist and persist results. */
+  // 缓存管理器：读取关注列表并持久化刷新结果。
   private readonly cache: CacheManager;
   /** Rate limiter gating every registry call. */
+  // 限流器：为每一次 registry 调用提供令牌闸门。
   private readonly limiter: TokenBucket;
   /** Static analyzer re-run on each refreshed package. */
+  // 静态分析器：对每个刷新后的包重新执行分析。
   private readonly analyzer: StaticAnalyzer;
   /** Optional semantic analyzer for refreshed packages (mutable at runtime). */
   private llmProvider: (() => LlmScanProvider | undefined) | undefined;
@@ -165,12 +182,14 @@ export class RefreshScheduler extends EventEmitter {
    *   {@link DEFAULT_INTERVAL_MS} (1 hour).
    */
   start(intervalMs: number = DEFAULT_INTERVAL_MS): void {
+    // 防止重复启动：先清除已存在的定时器。
     // Avoid double-starting: clear any existing interval first.
     if (this.intervalId !== null) {
       clearInterval(this.intervalId);
       this.intervalId = null;
     }
 
+    // 首次刷新立即在后台执行，不等待其完成。
     // Kick off the first cycle immediately in the background.
     void this.refreshWatchlist();
 
@@ -187,6 +206,7 @@ export class RefreshScheduler extends EventEmitter {
    * cycles from being scheduled. Safe to call when not running.
    */
   stop(): void {
+    // 仅取消定时器，进行中的刷新任务仍会继续执行完毕。
     if (this.intervalId !== null) {
       clearInterval(this.intervalId);
       this.intervalId = null;
@@ -209,18 +229,23 @@ export class RefreshScheduler extends EventEmitter {
    *   `refresh:error`. Never rejects for per-package refresh failures.
    */
   async refreshPackage(name: string): Promise<boolean> {
+    // 刷新开始前先广播 `refresh:start` 事件。
     this.emit('refresh:start', { packageName: name } satisfies RefreshStartPayload);
 
     try {
+      // 在发起 registry 请求前，先消耗一个限流令牌。
       // Gate the registry call through the rate limiter.
       await this.limiter.consume(1);
 
       const meta: PackageMetadata = await this.client.getPackageMetadata(name);
 
+      // 先持久化最新包元数据，即使后续分析失败也能保证缓存已更新。
       // Persist the fresh packument before doing anything else so the
       // cache is updated even if analysis fails downstream.
       await this.cache.setPackage(meta);
 
+      // 从最新版本 manifest 派生出一个 package.json 形式的对象供静态分析器使用。
+      // 分析器读取 name/version/scripts/browser/publishConfig.registry 等字段。
       // Derive a package.json-like object from the latest version manifest
       // for the static analyzer. The analyzer reads `name`, `version`,
       // `scripts`, `browser`, and `publishConfig.registry`; the manifest
@@ -248,6 +273,7 @@ export class RefreshScheduler extends EventEmitter {
       );
       return true;
     } catch (error) {
+      // 单个包失败仅上报事件而不抛异常，保证批量刷新可继续处理剩余包。
       // Per-package failures are reported, not thrown, so a batch refresh
       // continues with the remaining packages.
       this.emit(
@@ -300,8 +326,10 @@ export class RefreshScheduler extends EventEmitter {
    *   `false` after all stale packages have been attempted.
    */
   async refreshAll(): Promise<boolean> {
+    // 读取所有已过期（超出 TTL）的包并逐个顺序刷新。
     const stale = await this.cache.getStalePackages();
     let allSucceeded = true;
+    // 逐包串行处理，确保限流器生效、避免瞬时高并发请求。
     for (const name of stale) {
       const succeeded = await this.refreshPackage(name);
       allSucceeded = allSucceeded && succeeded;
@@ -320,6 +348,7 @@ export class RefreshScheduler extends EventEmitter {
    * @returns Resolves once all watched packages have been attempted.
    */
   private async refreshWatchlist(): Promise<void> {
+    // 取出用户关注列表，依次为每个包执行一次刷新。
     const watchlist = await this.cache.getWatchlist();
     for (const name of watchlist) {
       await this.refreshPackage(name);

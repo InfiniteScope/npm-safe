@@ -11,6 +11,12 @@
  * Shared parsing/validation helpers and the {@link LlmProviderError} class
  * are imported from {@link ./parse.js} so every provider reuses the same
  * logic instead of duplicating it.
+ *
+ * 本模块是多提供商 LLM 扫描核心：统一提供 LlmProviderOptions 接口、
+ * LlmProviderType 枚举与 createLlmProvider 工厂函数，由工厂分发到
+ * 具体的提供商实现。OpenAI 兼容实现（OpenAICompatibleLlmProvider）作为
+ * 参考实现置于本模块；Gemini 与 Anthropic 实现在兄弟模块中，通过工厂接入。
+ * 共享的解析/校验工具与 LlmProviderError 类取自 ./parse.js，避免各提供商重复实现。
  */
 
 import type { LlmScanReport } from "../scanner/types.js";
@@ -34,6 +40,7 @@ export { AnthropicLlmProvider } from "./anthropic.js";
 
 /**
  * Input passed to an LLM scan provider.
+ * 传给 LLM 扫描提供商的输入：包含待扫描包的名称、版本、描述与 README 等。
  */
 export interface LlmScanInput {
   readonly packageName: string;
@@ -45,6 +52,7 @@ export interface LlmScanInput {
 
 /**
  * Contract every LLM scan provider implements.
+ * 每个 LLM 扫描提供商都必须实现的统一契约（扫描 + 连通性测试）。
  */
 export interface LlmScanProvider {
   scan(input: LlmScanInput): Promise<LlmScanReport>;
@@ -53,6 +61,7 @@ export interface LlmScanProvider {
 
 /**
  * Supported LLM provider backends.
+ * 受支持的 LLM 提供商后端类型。
  */
 export enum LlmProviderType {
   OpenAi = "openai",
@@ -64,6 +73,7 @@ export enum LlmProviderType {
  * Unified options accepted by {@link createLlmProvider} and every concrete
  * provider constructor. Fields not relevant to a given backend are ignored
  * by that backend.
+ * 统一配置项：createLlmProvider 与各具体构造函数均接受；与当前后端无关的字段会被忽略。
  */
 export interface LlmProviderOptions {
   /** Backend to instantiate. @default {@link LlmProviderType.OpenAi} */
@@ -101,6 +111,8 @@ const DEFAULT_MAX_INPUT_CHARS = 12_000;
  * @param options - Provider configuration. When omitted, an OpenAI-
  * compatible provider is constructed with environment-derived defaults.
  * @returns A concrete {@link LlmScanProvider} instance.
+ * 按 options.provider 指定的后端构造对应的 LlmScanProvider 实例；
+ * 未指定时默认 OpenAI 兼容实现；省略参数时使用环境变量推导的默认配置。
  */
 export function createLlmProvider(options?: LlmProviderOptions): LlmScanProvider {
   switch (options?.provider ?? LlmProviderType.OpenAi) {
@@ -118,6 +130,8 @@ export function createLlmProvider(options?: LlmProviderOptions): LlmScanProvider
  *
  * Talks to any endpoint that implements the `/chat/completions` surface
  * (OpenAI, Azure OpenAI, local LM Studio / Ollama OpenAI shims, etc.).
+ * 兼容 OpenAI /chat/completions 接口的扫描提供商：可对接 OpenAI、
+ * Azure OpenAI、本地 LM Studio / Ollama 等任何实现该接口的服务。
  */
 export class OpenAICompatibleLlmProvider implements LlmScanProvider {
   private readonly apiKey?: string;
@@ -129,6 +143,7 @@ export class OpenAICompatibleLlmProvider implements LlmScanProvider {
   /**
    * @param options - Provider configuration. Env-var fallbacks:
    *   `apiKey` defaults to `process.env.OPENAI_API_KEY`.
+   *   apiKey 缺省时回退到环境变量 OPENAI_API_KEY。
    */
   constructor(options: LlmProviderOptions = {}) {
     this.apiKey = options.apiKey ?? process.env.OPENAI_API_KEY;
@@ -140,6 +155,7 @@ export class OpenAICompatibleLlmProvider implements LlmScanProvider {
 
   /** @inheritdoc */
   async scan(input: LlmScanInput): Promise<LlmScanReport> {
+    // 未配置 API Key 时返回未启用状态，不阻断其他扫描流程。
     if (!this.apiKey) {
       return {
         enabled: false,
@@ -147,6 +163,8 @@ export class OpenAICompatibleLlmProvider implements LlmScanProvider {
       };
     }
 
+    // 组装发送给模型的 JSON 载荷，README 截断到 maxInputChars 上限；
+    // 要求模型以 JSON 对象格式输出，便于后续解析为扫描报告。
     const content = JSON.stringify({
       packageName: input.packageName,
       version: input.version,
@@ -169,6 +187,7 @@ export class OpenAICompatibleLlmProvider implements LlmScanProvider {
 
   /** @inheritdoc */
   async testConnection(): Promise<boolean> {
+    // 无 API Key 直接判定失败；否则发送最小请求验证连通性。
     if (!this.apiKey) return false;
     await this.request({
       model: this.model,
@@ -183,12 +202,15 @@ export class OpenAICompatibleLlmProvider implements LlmScanProvider {
    *
    * @param body - The JSON request body.
    * @returns The `choices[0].message.content` string from the response.
-   * @throws {LlmProviderError} On network, timeout, HTTP, or shape errors.
-   */
+ * @throws {LlmProviderError} On network, timeout, HTTP, or shape errors.
+ * 向 /chat/completions 发起 POST 请求：带超时控制与错误归一化，
+ * 网络/超时/HTTP 状态/响应结构等异常统一抛出 LlmProviderError。
+ */
   private async request(body: Record<string, unknown>): Promise<string> {
     if (!this.apiKey) {
       throw new LlmProviderError("LLM provider is not configured.");
     }
+    // 通过 AbortController 与定时器实现请求超时自动中止。
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
@@ -232,6 +254,8 @@ export class OpenAICompatibleLlmProvider implements LlmScanProvider {
  *
  * @param value - The parsed JSON response body.
  * @returns The content string, or `undefined`.
+ * 从 OpenAI 风格的 chat completion 响应中提取 choices[0].message.content，
+ * 响应结构不符时返回 undefined。
  */
 function readResponseContent(value: unknown): string | undefined {
   if (!value || typeof value !== "object") return undefined;

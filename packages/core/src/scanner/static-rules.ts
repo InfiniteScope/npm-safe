@@ -648,6 +648,19 @@ const registryMismatchRule: ScanRule = {
 };
 
 /** All built-in static analysis rules, in registration order. */
+/**
+ * 全部内置静态分析规则（按注册顺序）：
+ * 1. install-script          可疑安装/生命周期脚本（curl/wget 到 IP、base64 载荷）
+ * 2. eval-obfuscation        eval/Function + 十六进制/Unicode 混淆
+ * 3. base64-shell            base64 大段编码 + shell 关键字
+ * 4. binary-links            直接下载可执行文件（.exe/.sh/.ps1 等）的链接
+ * 5. typosquatting           与流行包名高度相似的仿冒包名
+ * 6. secret-exposure         README/package.json 中泄露的密钥（npm token、AWS key、SSH 私钥）
+ * 7. child-process-browser   面向浏览器的包引入 child_process
+ * 8. suspicious-build-metadata  非标准的下划线前缀元数据字段
+ * 9. homograph-attack        包名中的西里尔等非 ASCII 同形字符
+ * 10. registry-mismatch      publishConfig 指向非标准注册表
+ */
 export const BUILTIN_RULES: readonly ScanRule[] = [
   installScriptRule,
   evalObfuscationRule,
@@ -689,8 +702,14 @@ export interface RuleDescriptor {
  * package's README and package.json and aggregates the findings into a
  * {@link StaticScanReport}.
  */
+/**
+ * 静态分析引擎：对包的 README 与 package.json 运行一组 ScanRule，
+ * 聚合发现项并生成 StaticScanReport（含评分与安全等级）。
+ */
 export class StaticAnalyzer {
+  /** 规则集合：以规则 id 为键，Map 保持注册顺序 */
   private readonly rules: Map<string, ScanRule>;
+  /** 可选的规则配置管理器：分析时应用启用/严重级别覆盖 */
   private readonly config: RuleConfigManager | null;
 
   /**
@@ -698,6 +717,7 @@ export class StaticAnalyzer {
    * @param config - Optional per-rule configuration manager whose overrides
    *   (enabled / severity) are applied at analysis time.
    */
+  // 构造：默认加载全部内置规则；若传入自定义规则集则以其为准
   constructor(rules?: ScanRule[], config?: RuleConfigManager) {
     this.rules = new Map(
       (rules ?? [...BUILTIN_RULES]).map((r) => [r.id, r]),
@@ -711,6 +731,7 @@ export class StaticAnalyzer {
    *
    * @param rule - The rule to register.
    */
+  // 运行时注册规则（插件系统入口）：同 id 规则原地替换，保持注册顺序
   registerRule(rule: ScanRule): void {
     this.rules.set(rule.id, rule);
   }
@@ -766,10 +787,13 @@ export class StaticAnalyzer {
     readme: string,
     packageJson?: Record<string, unknown>,
   ): StaticScanReport {
+    // 核心分析方法：遍历全部已注册规则，收集发现项
     const findings: ScanFinding[] = [];
     for (const rule of this.rules.values()) {
+      // 应用配置覆盖：被禁用的规则跳过执行
       const enabled = this.config?.isEnabled(rule.id, rule.enabled) ?? rule.enabled;
       if (!enabled) continue;
+      // 应用严重级别覆盖（若有）
       const severityOverride = this.config?.getSeverityOverride(rule.id);
       const ruleFindings = rule.match(readme, packageJson);
       for (const f of ruleFindings) {
@@ -781,14 +805,18 @@ export class StaticAnalyzer {
       }
     }
 
+    // 评分：从 100 分起，按发现项严重级别扣分（critical=-25/high=-15/medium=-8/low=-3）
     let score = MAX_SCORE;
     for (const f of findings) {
       score -= SEVERITY_WEIGHT[f.severity];
     }
+    // 将分数钳制到 [0, 100]
     score = Math.max(MIN_SCORE, Math.min(MAX_SCORE, score));
 
+    // 由分数推导整体安全等级
     const overallLevel = this.levelFromScore(score);
 
+    // 从 package.json 提取包名与版本（缺失时使用占位值）
     const packageName =
       readStringField(packageJson, 'name') ?? '<unknown>';
     const version =
@@ -810,6 +838,7 @@ export class StaticAnalyzer {
    * @param score - Clamped score in [0, 100].
    * @returns The corresponding security level.
    */
+  // 分数→等级映射：>=80 安全，>=50 可疑，>=20 危险，其余未知
   private levelFromScore(score: number): SecurityLevel {
     if (score >= 80) return SecurityLevel.Safe;
     if (score >= 50) return SecurityLevel.Suspicious;

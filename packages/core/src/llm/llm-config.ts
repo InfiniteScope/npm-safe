@@ -8,6 +8,12 @@
  *
  * API keys are stored in plain text at the configured path. The file is created
  * with `0o600` permissions when possible (best effort on Windows).
+ *
+ * 本模块负责 LLM 提供商配置的持久化与运行时解析。
+ * LlmConfigManager 读写 `~/.npm-safe/llm.json` 文件。配置是可选
+ * 的：当未配置 API Key 且环境中也不存在受支持的密钥时，LLM 扫描
+ * 会静默禁用，引擎其余功能照常工作。API Key 以明文存储，文件创建
+ * 时尽可能设置 0o600 权限（Windows 上尽力而为）。
  */
 
 import fs from 'node:fs';
@@ -21,6 +27,7 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_INPUT_CHARS = 12_000;
 const DEFAULT_MAX_TOKENS = 2000;
 
+// 各提供商对应的环境变量映射表：API Key / Base URL / 模型名。
 const ENV_KEY_MAP: Readonly<Record<LlmProviderType, string>> = {
   [LlmProviderType.OpenAi]: 'OPENAI_API_KEY',
   [LlmProviderType.Gemini]: 'GEMINI_API_KEY',
@@ -40,6 +47,7 @@ const ENV_MODEL_MAP: Readonly<Record<LlmProviderType, string>> = {
 };
 
 /** Persisted LLM configuration. */
+/** 持久化的 LLM 配置结构，与 llm.json 文件内容一一对应。 */
 export interface LlmConfig {
   /** Whether LLM scanning is enabled. */
   readonly enabled: boolean;
@@ -60,6 +68,7 @@ export interface LlmConfig {
 }
 
 /** Runtime status of the LLM integration, safe to display. */
+/** LLM 集成的运行时状态（可安全展示给用户，API Key 已脱敏）。 */
 export interface LlmStatus {
   /** Whether LLM scanning is enabled. */
   readonly enabled: boolean;
@@ -76,11 +85,13 @@ export interface LlmStatus {
 }
 
 /** Returns the default path for the LLM configuration file. */
+/** 返回 LLM 配置文件的默认路径（~/.npm-safe/llm.json）。 */
 export function getDefaultLlmConfigPath(): string {
   return path.join(os.homedir(), '.npm-safe', 'llm.json');
 }
 
 /** Masks an API key for display: keeps the first 4 and last 4 characters. */
+/** 对 API Key 脱敏显示：仅保留前 4 位与后 4 位，其余以 * 代替。 */
 function maskApiKey(key: string | undefined): string | undefined {
   if (!key) return undefined;
   if (key.length <= 8) return '*'.repeat(key.length);
@@ -92,6 +103,9 @@ function maskApiKey(key: string | undefined): string | undefined {
  *
  * Thread-safe per instance; concurrent instances may race on the file, which is
  * acceptable for a single-user desktop tool.
+ *
+ * 负责加载、修改并持久化 LLM 提供商配置。
+ * 单实例内线程安全；多实例并发写同一文件时可能竞争，对单用户桌面工具可接受。
  */
 export class LlmConfigManager {
   private readonly filePath: string;
@@ -103,6 +117,7 @@ export class LlmConfigManager {
   }
 
   /** Load (or initialize) the config file. */
+  /** 从磁盘加载配置文件（文件缺失或解析失败时返回默认配置）。 */
   private load(): LlmConfig {
     try {
       const raw = fs.readFileSync(this.filePath, 'utf8');
@@ -114,6 +129,7 @@ export class LlmConfigManager {
   }
 
   /** Persist the current configuration to disk. */
+  /** 将当前配置写回磁盘（自动创建目录并尽可能设置 0o600 权限）。 */
   private save(): void {
     try {
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
@@ -129,6 +145,7 @@ export class LlmConfigManager {
   }
 
   /** Normalize a partial config into a full config with defaults. */
+  /** 将部分配置规范化为带默认值的完整配置（校验 provider 取值合法性）。 */
   private normalize(input: Partial<LlmConfig>): LlmConfig {
     const provider =
       input.provider && Object.values(LlmProviderType).includes(input.provider)
@@ -152,6 +169,7 @@ export class LlmConfigManager {
   }
 
   /** Returns a masked status view suitable for display. */
+  /** 返回适合展示的脱敏状态视图（内部会解析生效的 API Key 并脱敏）。 */
   getStatus(): LlmStatus {
     const resolved = this.resolveApiKey();
     return {
@@ -165,6 +183,7 @@ export class LlmConfigManager {
   }
 
   /** Update the persisted config. */
+  /** 按传入的更新项合并配置，并立即持久化到磁盘。 */
   setConfig(update: Partial<LlmConfig>): void {
     const nextApiKey = update.apiKey !== undefined ? update.apiKey : this.config.apiKey;
     const next: LlmConfig = {
@@ -186,6 +205,8 @@ export class LlmConfigManager {
   /**
    * Resolve the effective API key, preferring the persisted config and falling
    * back to a provider-specific environment variable.
+   * 解析生效的 API Key：优先使用配置文件中的值，其次回退到
+   * 当前提供商对应的环境变量。
    */
   private resolveApiKey(): string | undefined {
     if (this.config.apiKey && this.config.apiKey.trim().length > 0) {
@@ -208,6 +229,8 @@ export class LlmConfigManager {
   /**
    * Create a configured {@link LlmScanProvider} if LLM scanning is enabled and
    * an API key is available; otherwise return `undefined`.
+   * 当 LLM 扫描已启用且存在可用 API Key 时，创建配置好的 LlmScanProvider；
+   * 否则返回 undefined（不启用 LLM 扫描）。
    */
   createProvider(): LlmScanProvider | undefined {
     const apiKey = this.resolveApiKey();
@@ -229,6 +252,7 @@ export class LlmConfigManager {
    * Test whether the current configuration can connect to the provider.
    *
    * Returns `false` when the provider is not configured or disabled.
+   * 测试当前配置能否连通提供商；提供商未配置或扫描被禁用时返回 false。
    */
   async testConnection(): Promise<boolean> {
     const provider = this.createProvider();

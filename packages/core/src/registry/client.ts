@@ -21,6 +21,18 @@
  *
  * @module registry/client
  */
+/**
+ * npm 注册表 API v2 的 HTTP 客户端。
+ *
+ * NpmRegistryClient 是对全局 fetch（Node 18+）的轻量封装，提供：
+ * - 超时：每次请求 10 秒内未完成即通过 AbortController 中止；
+ * - 指数退避重试：网络错误或非 2xx 响应最多重试 3 次，间隔 1s/2s/4s；
+ * - 压缩：Accept-Encoding 声明支持 gzip/deflate；
+ * - 自定义 User-Agent；
+ * - 类型化错误：失败统一抛 NpmRegistryError（携带 HTTP 状态码与状态文本）。
+ *
+ * 客户端刻意不包含缓存与限流——这两项由上层独立模块负责。
+ */
 
 import type {
   AbbreviatedVersion,
@@ -229,6 +241,7 @@ export class NpmRegistryClient {
    *   the registry returns a non-2xx status.
    */
   async getPackageMetadata(name: string): Promise<PackageMetadata> {
+    // 获取包完整元数据（packument）：GET {baseUrl}/{包名}
     return this.request<PackageMetadata>(`${this.baseUrl}/${encodeName(name)}`);
   }
 
@@ -248,6 +261,7 @@ export class NpmRegistryClient {
     name: string,
     version: string,
   ): Promise<AbbreviatedVersion> {
+    // 获取单个版本的清单：GET {baseUrl}/{包名}/{版本号}
     return this.request<AbbreviatedVersion>(
       `${this.baseUrl}/${encodeName(name)}/${encodeURIComponent(version)}`,
     );
@@ -307,10 +321,12 @@ export class NpmRegistryClient {
 
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       // Back off before every retry (skip on the first attempt).
+      // 每次尝试前先退避等待（第一次尝试不等待）
       if (attempt > 1) {
         await sleep(RETRY_BACKOFF_MS[attempt - 2]!);
       }
 
+      // 每次请求独立 AbortController：超过 REQUEST_TIMEOUT_MS 自动中止
       const controller = new AbortController();
       const timeoutId = setTimeout(
         () => controller.abort(),
@@ -331,12 +347,14 @@ export class NpmRegistryClient {
         if (dispatcher) {
           // undici's fetch accepts a `dispatcher` option to route the request
           // through a custom agent (e.g. a proxy).
+          // undici 的 fetch 支持 dispatcher 选项，用于走自定义代理（如 HTTP 代理）
           (init as { dispatcher?: Dispatcher }).dispatcher = dispatcher;
         }
 
         const response = await fetch(url, init);
 
         if (!response.ok) {
+          // 非 2xx 响应：包装为 NpmRegistryError 并继续重试
           const statusText = response.statusText;
           const message = `Registry request to ${url} failed: ${response.status} ${statusText}`;
           const error = new NpmRegistryError(
@@ -346,13 +364,16 @@ export class NpmRegistryClient {
           );
           lastError = error;
           // Non-2xx is retryable: continue to the next attempt.
+          // 非 2xx 可重试：进入下一轮尝试
           continue;
         }
 
+        // 成功：解析 JSON 并返回
         return (await response.json()) as T;
       } catch (error) {
         // An abort triggered by our own timeout is surfaced as an
         // NpmRegistryError so callers see a consistent error type.
+        // 自身超时中止统一转换为 NpmRegistryError，保证调用方错误类型一致
         if (error instanceof Error && error.name === 'AbortError') {
           lastError = new NpmRegistryError(
             `Registry request to ${url} timed out after ${REQUEST_TIMEOUT_MS}ms.`,
@@ -361,6 +382,7 @@ export class NpmRegistryClient {
           lastError = error;
         }
         // Network/parse errors are retryable: continue to the next attempt.
+        // 网络/解析错误可重试：进入下一轮尝试
         continue;
       } finally {
         clearTimeout(timeoutId);

@@ -1,3 +1,7 @@
+/**
+ * doctor 命令模块：诊断 npm-safe 的安装情况与安装门禁配置是否就绪，
+ * 逐项检查并汇总问题，同时输出对应的修复建议。
+ */
 import { Command } from "commander";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -20,6 +24,7 @@ interface CheckResult {
 
 /**
  * Run a diagnostic check, print the result, and count problems.
+ * 执行单项诊断检查：打印结果；失败时输出修复建议并记录到 problems 列表。
  */
 function runCheck(
   ok: boolean,
@@ -34,6 +39,7 @@ function runCheck(
   }
 }
 
+/** 注册 doctor 子命令：依次检查 PATH、门禁开关、shell 垫片与数据库可写性。 */
 export function registerDoctorCommand(program: Command): void {
   program
     .command("doctor")
@@ -46,6 +52,7 @@ export function registerDoctorCommand(program: Command): void {
       console.log(`  CLI: npm-safe (Node ${process.version})`);
 
       // 1. npm global bin directory reachable from PATH.
+      // 1. 检查 npm 全局 bin 目录是否已在 PATH 中。
       const globalBin = getNpmGlobalBin();
       const globalBinInPath =
         globalBin !== null && pathParts.includes(path.resolve(globalBin));
@@ -59,6 +66,7 @@ export function registerDoctorCommand(program: Command): void {
       );
 
       // 2. Install gate switch.
+      // 2. 检查安装门禁开关是否已启用及其阈值设置。
       const config = await readGateConfig();
       runCheck(
         config.enabled,
@@ -68,6 +76,7 @@ export function registerDoctorCommand(program: Command): void {
       );
 
       // 3. Shell wrappers / PATH shims.
+      // 3. 检查 shell 包装函数 / PATH 垫片是否已安装（Windows 与非 Windows 分支）。
       if (process.platform === "win32") {
         const shimDir = getShimDir();
         const shimsExist = ["npm", "pnpm", "yarn"].every((pm) =>
@@ -91,6 +100,8 @@ export function registerDoctorCommand(program: Command): void {
             // Authoritative check: `where npm.cmd` must resolve to the shim
             // first (the directory-index comparison is fragile against
             // duplicate PATH entries and case/short-path variants).
+            // 权威校验：`where npm.cmd` 必须优先解析到垫片目录
+            // （仅比较目录索引对重复的 PATH 项、大小写与短路径变体不可靠）。
             let first = "";
             try {
               first =
@@ -124,6 +135,7 @@ export function registerDoctorCommand(program: Command): void {
       }
 
       // 4. Shared database is writable.
+      // 4. 检查共享数据库是否可写（权限不足会影响扫描结果缓存）。
       const dbPath = getDefaultDbPath();
       try {
         const dbm = new DatabaseManager(dbPath);
@@ -138,6 +150,7 @@ export function registerDoctorCommand(program: Command): void {
         );
       }
 
+      // 汇总诊断结果：存在问题时打印问题清单并设置非零退出码。
       if (problems.length > 0) {
         console.log(`\n${problems.length} problem(s) found:`);
         for (const p of problems) console.log(`  - ${p}`);
@@ -149,6 +162,7 @@ export function registerDoctorCommand(program: Command): void {
 }
 
 /** Locate the npm global bin directory (e.g. %APPDATA%\npm on Windows). */
+/** 定位 npm 全局 bin 目录（Windows 上一般为 %APPDATA%\npm）。 */
 function getNpmGlobalBin(): string | null {
   if (process.platform === "win32") {
     const appData = process.env.APPDATA;

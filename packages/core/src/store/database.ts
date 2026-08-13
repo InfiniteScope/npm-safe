@@ -8,6 +8,9 @@
  *
  * @module store/database
  */
+// 本模块是 @npm-safe/core 的 SQLite 连接管理器：持有唯一的 better-sqlite3 连接，
+// 配置 WAL 模式 pragma 以支持并发安全读取，并在构造时执行 schema.ts 中声明的迁移列表。
+// 该模块只负责连接与迁移管理，不含查询助手、缓存或业务逻辑。
 
 import Database from "better-sqlite3";
 import {
@@ -22,6 +25,8 @@ import {
  * operation fails (open, pragma, migration). Wraps the original error so
  * callers can branch on a single typed error while still inspecting the cause.
  */
+// 数据库管理器专用的类型化错误：包装底层 better-sqlite3 的打开、pragma 或迁移失败，
+// 便于调用方按单一错误类型处理，同时仍可追溯原始 cause。
 export class DatabaseManagerError extends Error {
   /**
    * @param message - Human-readable error message.
@@ -43,13 +48,17 @@ export class DatabaseManagerError extends Error {
  * @param name - Migration file name from {@link getMigrationList}.
  * @returns The SQL string to run for that migration.
  */
+// 将迁移文件名映射为要执行的 SQL。目前仅有初始迁移；未来新增迁移时在此登记。
 function getMigrationSql(name: string): string {
   switch (name) {
+    // 初始迁移：创建全部核心表。
     case "001_initial.sql":
       return getInitialMigration();
+    // 检查历史迁移：创建 check_history 表。
     case "002_check_history.sql":
       return getCheckHistoryMigration();
     default:
+      // 未登记的迁移名直接报错。
       throw new DatabaseManagerError(`Unknown migration: ${name}`);
   }
 }
@@ -63,8 +72,12 @@ function getMigrationSql(name: string): string {
  * kept open and accessible via {@link DatabaseManager.getDb} until
  * {@link DatabaseManager.close} is called.
  */
+// 数据库管理器类：管理单个 SQLite 连接的生命周期。
+// 构造时打开（必要时创建）数据库文件、应用 WAL 及安全 pragma，
+// 并在事务中执行所有尚未应用的迁移；连接保持打开直到调用 close()。
 export class DatabaseManager {
   /** Underlying better-sqlite3 connection, or `null` after `close()`. */
+  // 底层 better-sqlite3 连接；close() 之后为 null。
   private db: Database.Database | null;
 
   /**
@@ -75,15 +88,18 @@ export class DatabaseManager {
    * @param dbPath - Filesystem path to the SQLite database file.
    */
   constructor(dbPath: string) {
+    // 打开数据库文件；fileMustExist=false 表示文件不存在时自动创建。
     try {
       this.db = new Database(dbPath, { fileMustExist: false });
     } catch (err) {
+      // 打开失败时包装为 DatabaseManagerError 并携带原始错误。
       throw new DatabaseManagerError(
         `Failed to open database at ${dbPath}: ${err instanceof Error ? err.message : String(err)}`,
         err,
       );
     }
 
+    // 依次应用连接级 pragma 与未执行的迁移。
     this.applyPragmas();
     this.runMigrations();
   }
@@ -93,12 +109,15 @@ export class DatabaseManager {
    * NORMAL synchronous (safe under WAL), and foreign-key enforcement.
    */
   private applyPragmas(): void {
+    // 连接级 pragma 列表：WAL 日志模式、5 秒忙超时、
+    // NORMAL 同步级别（WAL 模式下安全）以及外键约束开启。
     const pragmas = [
       "journal_mode=WAL",
       "busy_timeout=5000",
       "synchronous=NORMAL",
       "foreign_keys=ON",
     ];
+    // 逐个应用 pragma，任一失败则抛出包装错误。
     for (const stmt of pragmas) {
       try {
         this.db!.pragma(stmt);
@@ -124,6 +143,8 @@ export class DatabaseManager {
   private runMigrations(): void {
     const db = this.db!;
     try {
+      // 幂等创建 _migrations 迁移记录表；即使 schema 尚为空也必须存在，
+      // 以便记录第一次迁移的执行结果。
       db.exec(`
         CREATE TABLE IF NOT EXISTS _migrations (
           id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -147,6 +168,7 @@ export class DatabaseManager {
     );
 
     const applyOne = (name: string, sql: string): void => {
+      // 每条迁移在独立事务中执行：先执行 SQL，成功后写入迁移记录表。
       const tx = db.transaction(() => {
         db.exec(sql);
         insertMigration.run(name);
@@ -154,6 +176,7 @@ export class DatabaseManager {
       tx();
     };
 
+    // 遍历迁移列表，跳过已应用过的迁移，仅执行未记录的迁移。
     for (const name of getMigrationList()) {
       const existing = selectApplied.get(name);
       if (existing !== undefined) {
@@ -162,6 +185,7 @@ export class DatabaseManager {
       try {
         applyOne(name, getMigrationSql(name));
       } catch (err) {
+        // 迁移失败时抛出带迁移名的包装错误，便于定位问题。
         throw new DatabaseManagerError(
           `Failed to apply migration "${name}": ${err instanceof Error ? err.message : String(err)}`,
           err,
@@ -177,6 +201,7 @@ export class DatabaseManager {
    * @returns The active better-sqlite3 `Database` instance.
    */
   getDb(): Database.Database {
+    // 连接已被关闭时禁止继续使用。
     if (this.db === null) {
       throw new DatabaseManagerError("Database is not open");
     }
@@ -189,6 +214,7 @@ export class DatabaseManager {
    * close fails.
    */
   close(): void {
+    // 重复调用 close 是安全的：连接已关闭时直接返回（no-op）。
     if (this.db === null) {
       return;
     }
@@ -200,6 +226,7 @@ export class DatabaseManager {
         err,
       );
     } finally {
+      // 无论关闭成功与否，都置空连接引用。
       this.db = null;
     }
   }
